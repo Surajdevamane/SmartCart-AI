@@ -1,0 +1,10 @@
+flask
+flask-cors
+scikit-learn
+numpy
+pandas
+qrcode
+Pillow
+pymongo
+PyJWT
+bcrypt
