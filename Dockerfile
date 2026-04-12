@@ -32,9 +32,6 @@ RUN pip install --no-cache-dir \
     pandas \
     qrcode \
     Pillow \
-    PyJWT \
-    bcrypt \
-    pymongo \
     gunicorn
 
 # Expose port 7860 (required by HF Spaces)
