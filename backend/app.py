@@ -1,15 +1,21 @@
 """
-SmartCart AI — Flask Backend (v2)
-Real-world e-commerce backend with MongoDB, JWT auth, AI fraud detection & RL.
+SmartCart AI — Flask Backend (v3)
+No-auth, no-MongoDB version. Everything runs in-memory.
+Deployed on Hugging Face Spaces — serves built React frontend + REST API.
 """
 
-from flask import Flask, request, jsonify
+import os, sys
+
+# ── Allow `from models.xxx` and `from utils.xxx` to work when executed as
+#    `backend.app` via gunicorn (sys.path needs the backend dir on it).
+BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
+if BACKEND_DIR not in sys.path:
+    sys.path.insert(0, BACKEND_DIR)
+
+from flask import Flask, request, jsonify, send_from_directory, send_file
 from flask_cors import CORS
-from pymongo import MongoClient
-from bson import ObjectId
-import bcrypt, jwt, uuid, json, os, random, time
-from datetime import datetime, timedelta
-from functools import wraps
+import uuid, json, random, time, threading
+from datetime import datetime
 
 from models.fraud_model import FraudDetector
 from models.rl_agent import RLAgent
@@ -18,97 +24,28 @@ from utils.qr_generator import generate_qr
 # ------------------------------------------------------------------ #
 #  App Setup
 # ------------------------------------------------------------------ #
-app = Flask(__name__)
+STATIC_DIR = os.path.join(BACKEND_DIR, 'static')
+app = Flask(__name__, static_folder=STATIC_DIR, static_url_path='')
 CORS(app)
-app.config['SECRET_KEY'] = 'smartcart-ai-secret-key-2026'
 
-# MongoDB connection
-try:
-    client = MongoClient('mongodb://localhost:27017/', serverSelectionTimeoutMS=3000)
-    client.server_info()
-    db = client['smartcart_ai']
-    users_col = db['users']
-    transactions_col = db['transactions']
-    carts_col = db['carts']
-    # Create indexes
-    users_col.create_index('email', unique=True)
-    transactions_col.create_index('transaction_id', unique=True)
-    print("[MongoDB] Connected successfully!")
-except Exception as e:
-    print(f"[MongoDB] Connection failed: {e}")
-    print("[MongoDB] Make sure MongoDB is running on localhost:27017")
-    db = None
+# ------------------------------------------------------------------ #
+#  In-Memory Store (replaces MongoDB entirely)
+# ------------------------------------------------------------------ #
+_lock = threading.Lock()
+_carts: dict = {}          # session_id -> {product_id_str: qty}
+_transactions: list = []   # all transactions (newest first)
 
-# Initialize AI models
+# ------------------------------------------------------------------ #
+#  Initialize AI models
+# ------------------------------------------------------------------ #
 print("=" * 50)
-print("  SmartCart AI v2 — Initializing...")
+print("  SmartCart AI v3 — Initializing (No-Auth Mode)...")
 print("=" * 50)
 fraud_detector = FraudDetector()
 rl_agent = RLAgent()
 print("=" * 50)
 print("  All systems ready!")
 print("=" * 50)
-
-# ------------------------------------------------------------------ #
-#  Create demo user on startup
-# ------------------------------------------------------------------ #
-def _create_demo_user():
-    """Ensure a demo user exists for hackathon presentations."""
-    if db is None:
-        return
-    demo_email = 'demo@smartcart.ai'
-    if not users_col.find_one({'email': demo_email}):
-        hashed = bcrypt.hashpw(b'demo123', bcrypt.gensalt())
-        users_col.insert_one({
-            'name': 'Demo User',
-            'email': demo_email,
-            'password': hashed,
-            'phone': '+91 9000000000',
-            'created_at': datetime.now().isoformat(),
-            'addresses': [],
-            'avatar': 'https://ui-avatars.com/api/?name=Demo+User&background=0C831F&color=fff&size=128'
-        })
-        print("[Demo] Demo user created: demo@smartcart.ai / demo123")
-    else:
-        print("[Demo] Demo user already exists")
-
-_create_demo_user()
-
-# ------------------------------------------------------------------ #
-#  JWT Auth Middleware
-# ------------------------------------------------------------------ #
-def token_required(f):
-    @wraps(f)
-    def decorated(*args, **kwargs):
-        token = request.headers.get('Authorization', '').replace('Bearer ', '')
-        if not token:
-            return jsonify({'error': 'Authentication required'}), 401
-        try:
-            data = jwt.decode(token, app.config['SECRET_KEY'], algorithms=['HS256'])
-            current_user = users_col.find_one({'_id': ObjectId(data['user_id'])})
-            if not current_user:
-                return jsonify({'error': 'User not found'}), 401
-        except jwt.ExpiredSignatureError:
-            return jsonify({'error': 'Token expired'}), 401
-        except Exception:
-            return jsonify({'error': 'Invalid token'}), 401
-        return f(current_user, *args, **kwargs)
-    return decorated
-
-def optional_auth(f):
-    """Allow requests with or without auth."""
-    @wraps(f)
-    def decorated(*args, **kwargs):
-        token = request.headers.get('Authorization', '').replace('Bearer ', '')
-        current_user = None
-        if token:
-            try:
-                data = jwt.decode(token, app.config['SECRET_KEY'], algorithms=['HS256'])
-                current_user = users_col.find_one({'_id': ObjectId(data['user_id'])})
-            except Exception:
-                pass
-        return f(current_user, *args, **kwargs)
-    return decorated
 
 # ------------------------------------------------------------------ #
 #  Product Catalog with Real Images
@@ -233,112 +170,13 @@ PRODUCTS = [
 ]
 
 # ------------------------------------------------------------------ #
-#  Auth Endpoints
+#  Helper: get session_id from request
 # ------------------------------------------------------------------ #
-
-@app.route('/api/auth/signup', methods=['POST'])
-def signup():
-    """Register a new user."""
-    if db is None:
-        return jsonify({'error': 'Database not available'}), 500
-
-    data = request.get_json()
-    name = data.get('name', '').strip()
-    email = data.get('email', '').strip().lower()
-    password = data.get('password', '')
-    phone = data.get('phone', '').strip()
-
-    if not name or not email or not password:
-        return jsonify({'error': 'Name, email and password are required'}), 400
-
-    if len(password) < 6:
-        return jsonify({'error': 'Password must be at least 6 characters'}), 400
-
-    # Check if user exists
-    if users_col.find_one({'email': email}):
-        return jsonify({'error': 'Email already registered'}), 409
-
-    # Hash password and create user
-    hashed = bcrypt.hashpw(password.encode('utf-8'), bcrypt.gensalt())
-    user = {
-        'name': name,
-        'email': email,
-        'password': hashed,
-        'phone': phone,
-        'created_at': datetime.now().isoformat(),
-        'addresses': [],
-        'avatar': f"https://ui-avatars.com/api/?name={name.replace(' ', '+')}&background=0C831F&color=fff&size=128"
-    }
-    result = users_col.insert_one(user)
-    user_id = str(result.inserted_id)
-
-    # Generate JWT token
-    token = jwt.encode({
-        'user_id': user_id,
-        'exp': datetime.utcnow() + timedelta(days=30)
-    }, app.config['SECRET_KEY'], algorithm='HS256')
-
-    return jsonify({
-        'token': token,
-        'user': {
-            'id': user_id,
-            'name': name,
-            'email': email,
-            'phone': phone,
-            'avatar': user['avatar']
-        }
-    }), 201
-
-
-@app.route('/api/auth/login', methods=['POST'])
-def login():
-    """Login user."""
-    if db is None:
-        return jsonify({'error': 'Database not available'}), 500
-
-    data = request.get_json()
-    email = data.get('email', '').strip().lower()
-    password = data.get('password', '')
-
-    if not email or not password:
-        return jsonify({'error': 'Email and password are required'}), 400
-
-    user = users_col.find_one({'email': email})
-    if not user or not bcrypt.checkpw(password.encode('utf-8'), user['password']):
-        return jsonify({'error': 'Invalid email or password'}), 401
-
-    user_id = str(user['_id'])
-    token = jwt.encode({
-        'user_id': user_id,
-        'exp': datetime.utcnow() + timedelta(days=30)
-    }, app.config['SECRET_KEY'], algorithm='HS256')
-
-    return jsonify({
-        'token': token,
-        'user': {
-            'id': user_id,
-            'name': user['name'],
-            'email': user['email'],
-            'phone': user.get('phone', ''),
-            'avatar': user.get('avatar', '')
-        }
-    })
-
-
-@app.route('/api/auth/me', methods=['GET'])
-@token_required
-def get_me(current_user):
-    """Get current user profile."""
-    return jsonify({
-        'user': {
-            'id': str(current_user['_id']),
-            'name': current_user['name'],
-            'email': current_user['email'],
-            'phone': current_user.get('phone', ''),
-            'avatar': current_user.get('avatar', ''),
-            'created_at': current_user.get('created_at', '')
-        }
-    })
+def get_session_id():
+    """Read session_id from JSON body or query param."""
+    data = request.get_json(silent=True) or {}
+    sid = data.get('session_id') or request.args.get('session_id', '')
+    return sid.strip()
 
 # ------------------------------------------------------------------ #
 #  Product Endpoints
@@ -350,15 +188,17 @@ def get_products():
 
 
 # ------------------------------------------------------------------ #
-#  Cart Endpoints (per-user via MongoDB)
+#  Cart Endpoints (session-based, no auth)
 # ------------------------------------------------------------------ #
 
 @app.route('/api/cart', methods=['GET'])
-@token_required
-def get_cart(current_user):
-    user_id = str(current_user['_id'])
-    cart_doc = carts_col.find_one({'user_id': user_id}) or {'items': {}}
-    cart_items = cart_doc.get('items', {})
+def get_cart():
+    session_id = request.args.get('session_id', '').strip()
+    if not session_id:
+        return jsonify({"items": [], "total": 0, "count": 0})
+
+    with _lock:
+        cart_items = _carts.get(session_id, {})
 
     items = []
     total = 0
@@ -373,57 +213,55 @@ def get_cart(current_user):
 
 
 @app.route('/api/add_to_cart', methods=['POST'])
-@token_required
-def add_to_cart(current_user):
-    user_id = str(current_user['_id'])
-    data = request.get_json()
+def add_to_cart():
+    data = request.get_json() or {}
+    session_id = data.get('session_id', '').strip()
     product_id = str(data.get('product_id'))
     quantity = data.get('quantity', 1)
+
+    if not session_id:
+        return jsonify({"error": "session_id required"}), 400
 
     product = next((p for p in PRODUCTS if p['id'] == int(product_id)), None)
     if not product:
         return jsonify({"error": "Product not found"}), 404
 
-    cart_doc = carts_col.find_one({'user_id': user_id})
-    if not cart_doc:
-        carts_col.insert_one({'user_id': user_id, 'items': {product_id: quantity}})
-    else:
-        items = cart_doc.get('items', {})
-        items[product_id] = items.get(product_id, 0) + quantity
-        carts_col.update_one({'user_id': user_id}, {'$set': {'items': items}})
+    with _lock:
+        cart = _carts.setdefault(session_id, {})
+        cart[product_id] = cart.get(product_id, 0) + quantity
+        cart_count = sum(cart.values())
 
-    cart_doc = carts_col.find_one({'user_id': user_id})
-    cart_count = sum(cart_doc.get('items', {}).values())
     return jsonify({"message": f"Added {product['name']}", "cart_count": cart_count})
 
 
 @app.route('/api/update_cart', methods=['POST'])
-@token_required
-def update_cart(current_user):
-    user_id = str(current_user['_id'])
-    data = request.get_json()
+def update_cart():
+    data = request.get_json() or {}
+    session_id = data.get('session_id', '').strip()
     product_id = str(data.get('product_id'))
     quantity = data.get('quantity', 0)
 
-    cart_doc = carts_col.find_one({'user_id': user_id})
-    if not cart_doc:
+    if not session_id:
         return jsonify({"message": "Cart updated", "cart_count": 0})
 
-    items = cart_doc.get('items', {})
-    if quantity <= 0:
-        items.pop(product_id, None)
-    else:
-        items[product_id] = quantity
+    with _lock:
+        cart = _carts.setdefault(session_id, {})
+        if quantity <= 0:
+            cart.pop(product_id, None)
+        else:
+            cart[product_id] = quantity
+        cart_count = sum(cart.values())
 
-    carts_col.update_one({'user_id': user_id}, {'$set': {'items': items}})
-    return jsonify({"message": "Cart updated", "cart_count": sum(items.values())})
+    return jsonify({"message": "Cart updated", "cart_count": cart_count})
 
 
 @app.route('/api/clear_cart', methods=['POST'])
-@token_required
-def clear_cart(current_user):
-    user_id = str(current_user['_id'])
-    carts_col.update_one({'user_id': user_id}, {'$set': {'items': {}}}, upsert=True)
+def clear_cart():
+    data = request.get_json() or {}
+    session_id = data.get('session_id', '').strip()
+    if session_id:
+        with _lock:
+            _carts[session_id] = {}
     return jsonify({"message": "Cart cleared"})
 
 
@@ -432,16 +270,18 @@ def clear_cart(current_user):
 # ------------------------------------------------------------------ #
 
 @app.route('/api/checkout', methods=['POST'])
-@token_required
-def checkout(current_user):
-    user_id = str(current_user['_id'])
+def checkout():
     data = request.get_json() or {}
-    cart_doc = carts_col.find_one({'user_id': user_id})
+    session_id = data.get('session_id', '').strip()
 
-    if not cart_doc or not cart_doc.get('items'):
+    if not session_id:
+        return jsonify({"error": "session_id required"}), 400
+
+    with _lock:
+        cart_items = dict(_carts.get(session_id, {}))
+
+    if not cart_items:
         return jsonify({"error": "Cart is empty"}), 400
-
-    cart_items = cart_doc['items']
 
     items = []
     total = 0
@@ -457,33 +297,19 @@ def checkout(current_user):
     transaction_id = f"SC-{uuid.uuid4().hex[:8].upper()}"
     timestamp = datetime.now().isoformat()
 
-    # ---------------------------------------------------------------- #
-    # Compute realistic time_spent for fraud analysis.
-    #
-    # Problem: Demo users checkout in 30-120 seconds (real timer), but
-    # the ML model was trained with NORMAL shopping = 5-60 minutes.
-    # Sending raw real time always looks like fraud to the model.
-    #
-    # Fix: use real time if it's plausible (>= 3 min), otherwise
-    # compute a realistic estimate from cart size:
-    #   ~1.5 min per item on average (realistic in-store browse time).
-    # ---------------------------------------------------------------- #
     n_items = sum(int(v) for v in cart_items.values())
     raw_time_seconds = data.get('time_spent_seconds', None)
     if raw_time_seconds and isinstance(raw_time_seconds, (int, float)) and raw_time_seconds > 0:
         real_minutes = raw_time_seconds / 60.0
-        # Floor: at least (n_items * 1.2) minutes, capped between 5-45 min.
-        # This ensures a normal demo checkout always looks normal.
         realistic_floor = max(5.0, min(n_items * 1.2, 40.0))
         time_spent = round(max(real_minutes, realistic_floor), 2)
     else:
-        # No timer provided — simulate a realistic time
         time_spent = round(max(5.0, n_items * random.uniform(1.0, 2.5)), 1)
+
     fraud_explanation = fraud_detector.explain(n_items, total, time_spent)
     fraud_score = fraud_explanation['fraud_score']
     rl_result = rl_agent.decide(n_items, time_spent, fraud_score)
 
-    # QR Code
     qr_data = {
         "transaction_id": transaction_id,
         "total": round(total, 2),
@@ -493,11 +319,8 @@ def checkout(current_user):
     }
     qr_image = generate_qr(qr_data)
 
-    # Store in MongoDB
     tx_doc = {
-        'user_id': user_id,
-        'user_name': current_user['name'],
-        'user_email': current_user['email'],
+        'session_id': session_id,
         'transaction_id': transaction_id,
         'items': items,
         'total': round(total, 2),
@@ -509,10 +332,9 @@ def checkout(current_user):
         'trust_score': rl_result['trust_score'],
         'status': 'paid'
     }
-    transactions_col.insert_one(tx_doc)
-
-    # Clear cart
-    carts_col.update_one({'user_id': user_id}, {'$set': {'items': {}}})
+    with _lock:
+        _transactions.insert(0, tx_doc)
+        _carts[session_id] = {}
 
     return jsonify({
         "transaction_id": transaction_id,
@@ -564,7 +386,9 @@ def verify_exit():
     data = request.get_json()
     transaction_id = data.get('transaction_id', '')
 
-    tx = transactions_col.find_one({'transaction_id': transaction_id})
+    with _lock:
+        tx = next((t for t in _transactions if t['transaction_id'] == transaction_id), None)
+
     if not tx:
         return jsonify({"valid": False, "message": "Transaction not found", "decision": "Verification Required"}), 404
 
@@ -582,10 +406,13 @@ def verify_exit():
 
 
 @app.route('/api/analytics', methods=['GET'])
-@token_required
-def analytics(current_user):
-    user_id = str(current_user['_id'])
-    txs = list(transactions_col.find({'user_id': user_id}).sort('_id', -1))
+def analytics():
+    session_id = request.args.get('session_id', '').strip()
+    with _lock:
+        if session_id:
+            txs = [t for t in _transactions if t.get('session_id') == session_id]
+        else:
+            txs = list(_transactions)
 
     if not txs:
         return jsonify({
@@ -621,10 +448,14 @@ def analytics(current_user):
 
 
 @app.route('/api/orders', methods=['GET'])
-@token_required
-def get_orders(current_user):
-    user_id = str(current_user['_id'])
-    txs = list(transactions_col.find({'user_id': user_id}).sort('_id', -1).limit(20))
+def get_orders():
+    session_id = request.args.get('session_id', '').strip()
+    with _lock:
+        if session_id:
+            txs = [t for t in _transactions if t.get('session_id') == session_id][:20]
+        else:
+            txs = list(_transactions[:20])
+
     orders = []
     for t in txs:
         orders.append({
@@ -640,7 +471,23 @@ def get_orders(current_user):
 
 
 # ------------------------------------------------------------------ #
+#  Serve React SPA (catch-all for client-side routing)
+# ------------------------------------------------------------------ #
+@app.route('/', defaults={'path': ''})
+@app.route('/<path:path>')
+def serve_react(path):
+    """Serve the built React app for all non-API routes."""
+    if path and os.path.exists(os.path.join(STATIC_DIR, path)):
+        return send_from_directory(STATIC_DIR, path)
+    index_path = os.path.join(STATIC_DIR, 'index.html')
+    if os.path.exists(index_path):
+        return send_file(index_path)
+    return jsonify({'message': 'SmartCart AI API is running. Frontend not built yet.'}), 200
+
+
+# ------------------------------------------------------------------ #
 #  Run
 # ------------------------------------------------------------------ #
 if __name__ == '__main__':
-    app.run(debug=True, port=5000)
+    port = int(os.environ.get('PORT', 7860))
+    app.run(debug=False, host='0.0.0.0', port=port)

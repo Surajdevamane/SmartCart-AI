@@ -4,23 +4,48 @@ import './index.css'
 const API = '/api'
 
 // ============================================================
+// Session ID — generated once per browser tab, persisted in sessionStorage
+// ============================================================
+function getSessionId() {
+  let sid = sessionStorage.getItem('smartcart_session_id')
+  if (!sid) {
+    sid = 'sc-' + Math.random().toString(36).slice(2) + Date.now().toString(36)
+    sessionStorage.setItem('smartcart_session_id', sid)
+  }
+  return sid
+}
+
+// ============================================================
 // Session Timer Hook — tracks REAL shopping duration
 // ============================================================
 function useSessionTimer() {
   const startRef = useRef(Date.now())
-  const getElapsed = () => Math.floor((Date.now() - startRef.current) / 1000) // seconds
+  const getElapsed = () => Math.floor((Date.now() - startRef.current) / 1000)
   const reset = () => { startRef.current = Date.now() }
   return { getElapsed, reset }
 }
 
 // ============================================================
-// API Helper — auto-attach JWT token
+// API Helper — auto-attach session_id to POST bodies & GET params
 // ============================================================
 function apiCall(endpoint, options = {}) {
-  const token = localStorage.getItem('smartcart_token')
+  const sid = getSessionId()
   const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) }
-  if (token) headers['Authorization'] = `Bearer ${token}`
-  return fetch(`${API}${endpoint}`, { ...options, headers })
+
+  let url = `${API}${endpoint}`
+
+  if (!options.method || options.method === 'GET') {
+    // append session_id as query param
+    const sep = url.includes('?') ? '&' : '?'
+    url = `${url}${sep}session_id=${encodeURIComponent(sid)}`
+    return fetch(url, { ...options, headers })
+  } else {
+    // inject session_id into JSON body
+    let body = {}
+    try { body = options.body ? JSON.parse(options.body) : {} } catch { body = {} }
+    body.session_id = sid
+    return fetch(url, { ...options, headers, body: JSON.stringify(body) })
+  }
 }
 
 // ============================================================
@@ -69,145 +94,6 @@ function ProcessingOverlay({ steps }) {
               {s.label}
             </div>
           ))}
-        </div>
-      </div>
-    </div>
-  )
-}
-
-// ============================================================
-// AUTH PAGES — Login / Signup + Demo Mode
-// ============================================================
-function AuthPage({ onLogin }) {
-  const [isLogin, setIsLogin] = useState(true)
-  const [name, setName] = useState('')
-  const [email, setEmail] = useState('')
-  const [password, setPassword] = useState('')
-  const [phone, setPhone] = useState('')
-  const [error, setError] = useState('')
-  const [loading, setLoading] = useState(false)
-  const [demoLoading, setDemoLoading] = useState(false)
-
-  const doLogin = async (emailVal, passwordVal) => {
-    const res = await fetch(`${API}/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: emailVal, password: passwordVal })
-    })
-    const data = await res.json()
-    if (!res.ok) throw new Error(data.error || 'Login failed')
-    localStorage.setItem('smartcart_token', data.token)
-    localStorage.setItem('smartcart_user', JSON.stringify(data.user))
-    onLogin(data.user, data.token)
-  }
-
-  const handleDemoLogin = async () => {
-    setDemoLoading(true)
-    setError('')
-    try {
-      await doLogin('demo@smartcart.ai', 'demo123')
-    } catch (err) {
-      setError('Demo login failed — make sure the backend is running.')
-    }
-    setDemoLoading(false)
-  }
-
-  const handleSubmit = async (e) => {
-    e.preventDefault()
-    setError('')
-    setLoading(true)
-    const endpoint = isLogin ? '/auth/login' : '/auth/signup'
-    const body = isLogin
-      ? { email, password }
-      : { name, email, password, phone }
-    try {
-      const res = await fetch(`${API}${endpoint}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body)
-      })
-      const data = await res.json()
-      if (!res.ok) {
-        setError(data.error || 'Something went wrong')
-      } else {
-        localStorage.setItem('smartcart_token', data.token)
-        localStorage.setItem('smartcart_user', JSON.stringify(data.user))
-        onLogin(data.user, data.token)
-      }
-    } catch {
-      setError('Cannot connect to server. Make sure the backend is running.')
-    }
-    setLoading(false)
-  }
-
-  return (
-    <div className="auth-page">
-      <div className="auth-container">
-        <div className="auth-logo">
-          <div className="auth-logo-icon">🛒</div>
-          <h1>SmartCart AI</h1>
-          <p>AI-Powered Queue-less Retail Checkout</p>
-        </div>
-
-        {/* Demo Mode Banner */}
-        {/* <div className="demo-banner">
-          <div className="demo-banner-title">🎯 Hackathon Demo</div>
-          <div className="demo-banner-sub">Skip registration and explore instantly</div>
-          <button
-            className="btn-demo-login"
-            onClick={handleDemoLogin}
-            disabled={demoLoading}
-          >
-            {demoLoading ? '⏳ Logging in...' : '🚀 Try Demo — No Sign Up Needed'}
-          </button>
-        </div> */}
-
-        {/* <div className="auth-divider"><span>or sign in with your account</span></div> */}
-
-        <div className="auth-card">
-          <h2>{isLogin ? 'Welcome back!' : 'Create your account'}</h2>
-          <p className="auth-subtitle">
-            {isLogin ? 'Login to continue shopping' : 'Join SmartCart for smart shopping'}
-          </p>
-
-          {error && <div className="form-error">{error}</div>}
-
-          <form onSubmit={handleSubmit}>
-            {!isLogin && (
-              <div className="form-group">
-                <label className="form-label">Full Name</label>
-                <input className="form-input" type="text" placeholder="John Doe"
-                  value={name} onChange={e => setName(e.target.value)} required />
-              </div>
-            )}
-            <div className="form-group">
-              <label className="form-label">Email Address</label>
-              <input className="form-input" type="email" placeholder="you@example.com"
-                value={email} onChange={e => setEmail(e.target.value)} required />
-            </div>
-            <div className="form-group">
-              <label className="form-label">Password</label>
-              <input className="form-input" type="password" placeholder="Min 6 characters"
-                value={password} onChange={e => setPassword(e.target.value)} required minLength={6} />
-            </div>
-            {!isLogin && (
-              <div className="form-group">
-                <label className="form-label">Phone Number (Optional)</label>
-                <input className="form-input" type="tel" placeholder="+91 9876543210"
-                  value={phone} onChange={e => setPhone(e.target.value)} />
-              </div>
-            )}
-            <button className="btn btn-primary btn-block btn-lg" type="submit" disabled={loading}>
-              {loading ? 'Please wait...' : isLogin ? 'Login' : 'Create Account'}
-            </button>
-          </form>
-
-          <div className="auth-switch">
-            {isLogin ? "Don't have an account? " : 'Already have an account? '}
-            <button onClick={() => { setIsLogin(!isLogin); setError('') }}>
-              {isLogin ? 'Sign up' : 'Login'}
-            </button>
-          </div>
         </div>
       </div>
     </div>
@@ -282,9 +168,7 @@ function ProductList({ products, onAdd, searchQuery, setSearchQuery }) {
               {p.rating >= 4.7 && <span className="product-tag">Bestseller</span>}
             </div>
             <div className="product-card-body">
-              <div className="product-delivery">
-                {/* <span className="dot">⚡</span> 10 min delivery */}
-              </div>
+              <div className="product-delivery"></div>
               <div className="product-name">{p.name}</div>
               <div className="product-weight">{p.weight}</div>
               <div className="product-bottom">
@@ -825,7 +709,6 @@ function AnalyticsPage() {
 // MAIN APP
 // ============================================================
 function App() {
-  const [user, setUser] = useState(null)
   const [page, setPage] = useState('products')
   const [products, setProducts] = useState([])
   const [cart, setCart] = useState([])
@@ -837,18 +720,9 @@ function App() {
   const [toastVis, setToastVis] = useState(false)
   const [search, setSearch] = useState('')
   const [lastTxId, setLastTxId] = useState('')
-  const [showDropdown, setShowDropdown] = useState(false)
   const { getElapsed, reset: resetTimer } = useSessionTimer()
 
-  // Check stored auth on load
-  useEffect(() => {
-    const stored = localStorage.getItem('smartcart_user')
-    if (stored) {
-      try { setUser(JSON.parse(stored)) } catch { localStorage.clear() }
-    }
-  }, [])
-
-  // Load products
+  // Load products on mount
   useEffect(() => {
     fetch(`${API}/products`)
       .then(r => r.json())
@@ -859,15 +733,6 @@ function App() {
   const showToast = (m) => {
     setToast(m); setToastVis(true)
     setTimeout(() => setToastVis(false), 2000)
-  }
-
-  const handleLogin = (u) => { setUser(u); showToast(`Welcome, ${u.name}!`) }
-
-  const handleLogout = () => {
-    localStorage.removeItem('smartcart_token')
-    localStorage.removeItem('smartcart_user')
-    setUser(null); setCart([]); setCartCount(0); setPage('products')
-    setShowDropdown(false)
   }
 
   const refreshCart = useCallback(async () => {
@@ -911,7 +776,7 @@ function App() {
   }
 
   const checkout = async () => {
-    const elapsedSeconds = getElapsed()  // real session time in seconds
+    const elapsedSeconds = getElapsed()
     setProcessing(true)
     const steps = [
       { label: 'Validating payment...', status: 'active' },
@@ -929,7 +794,6 @@ function App() {
     }
 
     try {
-      // Send real time_spent_seconds to backend
       const r = await apiCall('/checkout', {
         method: 'POST',
         body: JSON.stringify({ time_spent_seconds: elapsedSeconds })
@@ -938,21 +802,11 @@ function App() {
       await new Promise(r => setTimeout(r, 300))
       setReceipt(d); setLastTxId(d.transaction_id)
       setCartCount(0); setCart([]); setPage('receipt')
-      resetTimer()  // reset timer for next session
+      resetTimer()
     } catch {
       alert('Checkout failed. Is the backend running?')
     }
     setProcessing(false)
-  }
-
-  // If not logged in, show auth page
-  if (!user) {
-    return (
-      <>
-        <Toast msg={toast} visible={toastVis} />
-        <AuthPage onLogin={handleLogin} />
-      </>
-    )
   }
 
   return (
@@ -1006,30 +860,6 @@ function App() {
               <span className="nav-icon">📊</span>
               <span className="nav-text">Orders</span>
             </button>
-
-            {/* User Menu */}
-            <div className="user-menu">
-              <img className="user-avatar" src={user.avatar} alt={user.name}
-                onClick={() => setShowDropdown(!showDropdown)} />
-              {showDropdown && (
-                <>
-                  <div style={{ position: 'fixed', inset: 0, zIndex: 150 }}
-                    onClick={() => setShowDropdown(false)} />
-                  <div className="user-dropdown">
-                    <div className="dropdown-header">
-                      <div className="name">{user.name}</div>
-                      <div className="email">{user.email}</div>
-                    </div>
-                    <button className="dropdown-item" onClick={() => { setPage('analytics'); setShowDropdown(false) }}>
-                      📦 My Orders
-                    </button>
-                    <button className="dropdown-item danger" onClick={handleLogout}>
-                      🚪 Logout
-                    </button>
-                  </div>
-                </>
-              )}
-            </div>
           </div>
         </div>
       </nav>
